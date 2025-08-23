@@ -1,7 +1,7 @@
 {
   "name": "raahat-server",
   "version": "1.0.0",
-  "description": "Express server with Prisma ORM and AWS Lambda support",
+  "description": "Disaster Management Express server with Prisma ORM, PostGIS and AWS Lambda support",
   "main": "app.js",
   "scripts": {
     "start": "node app.js",
@@ -11,7 +11,13 @@
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev",
     "prisma:studio": "prisma studio",
-    "prisma:seed": "node prisma/seed.js"
+    "prisma:seed": "node prisma/seed.js",
+    "prisma:deploy": "prisma migrate deploy",
+    "prisma:reset": "prisma migrate reset --force",
+    "db:setup": "prisma migrate dev && prisma generate && prisma db seed"
+  },
+  "prisma": {
+    "seed": "node prisma/seed.js"
   },
   "dependencies": {
     "@prisma/client": "^5.20.0",
@@ -19,7 +25,6 @@
     "aws-serverless-express": "^3.4.0",
     "bcrypt": "^5.1.1",
     "cors": "^2.8.5",
-    "crypto": "^1.0.1",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "express-rate-limit": "^7.4.0",
@@ -31,11 +36,16 @@
   "devDependencies": {
     "nodemon": "^3.1.4",
     "prisma": "^5.20.0",
-    "serverless": "^4.1.0",
-    "serverless-offline": "^13.6.0",
+    "serverless": "^3.38.0",
+    "serverless-offline": "^12.0.4",
     "serverless-dotenv-plugin": "^6.0.0"
   },
   "keywords": [
+    "disaster-management",
+    "emergency-response",
+    "sos",
+    "geospatial",
+    "postgis",
     "express",
     "prisma",
     "postgresql",
