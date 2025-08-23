@@ -134,16 +134,16 @@ router.get("/", auth, adminAuth, async (req, res, next) => {
         select: {
           id: true,
           email: true,
-          username: true,
-          firstName: true,
-          lastName: true,
+          fullName: true,
+          phone: true,
           role: true,
-          isActive: true,
+          isVerified: true,
+          isAvailable: true,
           createdAt: true,
           _count: {
             select: {
-              posts: true,
-              comments: true,
+              sosRequests: true,
+              assignedSos: true,
             },
           },
         },
@@ -180,17 +180,18 @@ router.get("/:id", async (req, res, next) => {
       where: { id },
       select: {
         id: true,
-        username: true,
-        firstName: true,
-        lastName: true,
-        bio: true,
-        avatar: true,
+        email: true,
+        fullName: true,
+        phone: true,
+        role: true,
+        isVerified: true,
+        isAvailable: true,
+        governmentIdUrl: true,
         createdAt: true,
         _count: {
           select: {
-            posts: true,
-            comments: true,
-            likes: true,
+            sosRequests: true,
+            assignedSos: true,
           },
         },
       },
@@ -213,45 +214,44 @@ router.get("/:id", async (req, res, next) => {
 });
 
 // @route   PATCH /api/users/:id/status
-// @desc    Update user status (Admin only)
+// @desc    Update user verification status (Admin only)
 // @access  Private/Admin
 router.patch("/:id/status", auth, adminAuth, async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { isActive } = req.body;
+    const { isVerified } = req.body;
 
-    if (typeof isActive !== "boolean") {
+    if (typeof isVerified !== "boolean") {
       return res.status(400).json({
         error: "Invalid input",
-        message: "isActive must be a boolean value",
+        message: "isVerified must be a boolean value",
       });
     }
 
-    // Prevent admin from deactivating themselves
-    if (id === req.user.id && !isActive) {
+    // Prevent admin from unverifying themselves
+    if (id === req.user.id && !isVerified) {
       return res.status(400).json({
         error: "Invalid operation",
-        message: "You cannot deactivate your own account",
+        message: "You cannot unverify your own account",
       });
     }
 
     const user = await prisma.user.update({
       where: { id },
-      data: { isActive },
+      data: { isVerified },
       select: {
         id: true,
         email: true,
-        username: true,
-        firstName: true,
-        lastName: true,
+        fullName: true,
+        phone: true,
         role: true,
-        isActive: true,
+        isVerified: true,
         updatedAt: true,
       },
     });
 
     res.json({
-      message: `User ${isActive ? "activated" : "deactivated"} successfully`,
+      message: `User ${isVerified ? "verified" : "unverified"} successfully`,
       user,
     });
   } catch (error) {

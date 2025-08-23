@@ -92,11 +92,12 @@ echo "✅ Disaster Geospatial: Found $disaster_geo_count events containing point
 # Test 5: User Management
 echo -e "\n5️⃣  Testing User Management..."
 users_list=$(make_request "GET" "/users")
-if echo "$users_list" | grep -q '"success":true'; then
+if echo "$users_list" | grep -q '"message":"Users retrieved successfully"'; then
     users_count=$(echo "$users_list" | grep -o '"total":[0-9]*' | grep -o '[0-9]*')
     echo "✅ Users Fetch: Found $users_count users"
 else
     echo "❌ Users Fetch: Failed"
+    echo "Response: $users_list"
 fi
 
 # Summary
