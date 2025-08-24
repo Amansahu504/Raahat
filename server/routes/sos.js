@@ -1,34 +1,23 @@
 const express = require("express");
 const { PrismaClient } = require("@prisma/client");
-const { auth } = require("../middleware/auth");
+const { protect, authorize } = require("../middleware/auth");
 const { body, validationResult, query } = require("express-validator");
+const aiService = require("../services/aiService");
 
 const router = express.Router();
 const prisma = new PrismaClient();
 
-// Validation middleware
+// Validation middleware for SOS creation (simplified - AI will classify)
 const sosValidation = [
   body("text")
-    .isLength({ min: 10, max: 500 })
-    .withMessage("SOS text must be between 10 and 500 characters"),
-  body("latitude")
-    .isFloat({ min: -90, max: 90 })
-    .withMessage("Invalid latitude"),
-  body("longitude")
-    .isFloat({ min: -180, max: 180 })
-    .withMessage("Invalid longitude"),
-  body("category")
-    .isIn(["Needs Rescue", "Medical Emergency", "Fire", "Flood", "Other"])
-    .withMessage("Invalid category"),
-  body("urgency")
-    .isIn(["Low", "Medium", "High", "Critical"])
-    .withMessage("Invalid urgency level"),
+    .isLength({ min: 10, max: 1000 })
+    .withMessage("SOS text must be between 10 and 1000 characters"),
 ];
 
 // @route   POST /api/sos
-// @desc    Create a new SOS request
-// @access  Private
-router.post("/", auth, sosValidation, async (req, res) => {
+// @desc    Create a new SOS request (USER role)
+// @access  Private - User role required
+router.post("/", protect, sosValidation, async (req, res) => {
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -39,8 +28,37 @@ router.post("/", auth, sosValidation, async (req, res) => {
       });
     }
 
-    const { text, latitude, longitude, category, urgency } = req.body;
+    const { text } = req.body;
     const userId = req.user.id;
+
+    // Get user's current location using PostgreSQL native point syntax
+    const userWithLocation = await prisma.$queryRaw`
+      SELECT id, "fullName", location[0] as longitude, location[1] as latitude
+      FROM users 
+      WHERE id = ${userId} AND location IS NOT NULL
+    `;
+
+    if (
+      !userWithLocation ||
+      userWithLocation.length === 0 ||
+      !userWithLocation[0].latitude
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "User location not found. Please update your location first using PUT /api/user/location",
+      });
+    }
+
+    const user = userWithLocation[0];
+    const { latitude, longitude } = user;
+
+    // Call AI service to classify the SOS text
+    console.log("Calling AI service for text classification...");
+    const { category, urgency } = await aiService.classifySOSText(text);
+    console.log(
+      `AI Classification result: category=${category}, urgency=${urgency}`
+    );
 
     // Create SOS using raw SQL for PostgreSQL Point
     const sos = await prisma.$queryRaw`
@@ -62,8 +80,19 @@ router.post("/", auth, sosValidation, async (req, res) => {
       success: true,
       message: "SOS request created successfully",
       data: {
-        sos: sos[0],
-        coordinates: { latitude, longitude },
+        sos: {
+          ...sos[0],
+          location: { latitude, longitude },
+          user: {
+            id: user.id,
+            fullName: user.fullName,
+          },
+        },
+        aiClassification: {
+          category,
+          urgency,
+          source: "AI Service",
+        },
       },
     });
   } catch (error) {
@@ -84,7 +113,8 @@ router.post("/", auth, sosValidation, async (req, res) => {
 // @access  Private (Admin/Volunteer)
 router.get(
   "/",
-  auth,
+  protect,
+  authorize("ADMIN", "VOLUNTEER", "DEPARTMENT", "SUPER_ADMIN"),
   [
     query("page")
       .optional()
@@ -247,7 +277,7 @@ router.get(
 // @access  Private (Admin/Department)
 router.put(
   "/:id/assign",
-  auth,
+  protect,
   [body("volunteerId").isInt().withMessage("Volunteer ID must be an integer")],
   async (req, res) => {
     try {
@@ -327,7 +357,7 @@ router.put(
 // @route   PUT /api/sos/:id/resolve
 // @desc    Mark SOS as resolved
 // @access  Private (Assigned volunteer or Admin)
-router.put("/:id/resolve", auth, async (req, res) => {
+router.put("/:id/resolve", protect, async (req, res) => {
   try {
     const { id } = req.params;
     const userId = req.user.id;
