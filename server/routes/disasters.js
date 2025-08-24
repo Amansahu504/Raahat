@@ -1,17 +1,19 @@
 const express = require("express");
 const { PrismaClient } = require("@prisma/client");
-const { auth } = require("../middleware/auth");
+const { protect, authorize } = require("../middleware/auth");
 const { body, validationResult, query } = require("express-validator");
+const aiService = require("../services/aiService");
 
 const router = express.Router();
 const prisma = new PrismaClient();
 
-// @route   POST /api/disasters
-// @desc    Create a new disaster event
+// @route   POST /api/disaster
+// @desc    Create a new disaster event with AI-powered satellite data analysis (ADMIN role)
 // @access  Private (Admin/Department only)
 router.post(
   "/",
-  auth,
+  protect,
+  authorize("ADMIN", "DEPARTMENT", "SUPER_ADMIN"),
   [
     body("eventName")
       .isLength({ min: 3, max: 100 })
@@ -19,12 +21,9 @@ router.post(
     body("disasterType")
       .isIn(["FLOOD", "FIRE", "EARTHQUAKE", "CYCLONE"])
       .withMessage("Invalid disaster type"),
-    body("coordinates")
-      .isArray({ min: 4 })
-      .withMessage("Coordinates must be an array with at least 4 points"),
-    body("coordinates.*")
-      .isArray({ min: 2, max: 2 })
-      .withMessage("Each coordinate must be [longitude, latitude]"),
+    body("satelliteData")
+      .isObject()
+      .withMessage("Satellite data must be an object"),
   ],
   async (req, res) => {
     try {
@@ -37,68 +36,65 @@ router.post(
         });
       }
 
-      // Check if user has permission
-      if (!["ADMIN", "DEPARTMENT", "SUPER_ADMIN"].includes(req.user.role)) {
-        return res.status(403).json({
+      const { eventName, disasterType, satelliteData } = req.body;
+
+      console.log("Calling AI service for disaster area analysis...");
+
+      // Call AI service to analyze satellite data and get affected area polygon
+      const geoJsonPolygon = await aiService.analyzeDisasterArea(
+        eventName,
+        disasterType,
+        satelliteData
+      );
+
+      console.log(`AI Disaster Analysis result:`, geoJsonPolygon);
+
+      if (
+        !geoJsonPolygon.coordinates ||
+        !Array.isArray(geoJsonPolygon.coordinates[0])
+      ) {
+        return res.status(400).json({
           success: false,
-          message: "Access denied. Insufficient permissions.",
+          message: "Invalid polygon coordinates from AI analysis",
         });
       }
 
-      const { eventName, disasterType, coordinates } = req.body;
-
-      // Validate coordinates format
-      for (const coord of coordinates) {
-        if (
-          coord.length !== 2 ||
-          typeof coord[0] !== "number" ||
-          typeof coord[1] !== "number" ||
-          coord[1] < -90 ||
-          coord[1] > 90 ||
-          coord[0] < -180 ||
-          coord[0] > 180
-        ) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "Invalid coordinates format. Use [longitude, latitude] format.",
-          });
-        }
-      }
-
-      // Ensure polygon is closed (first and last points are the same)
-      const firstPoint = coordinates[0];
-      const lastPoint = coordinates[coordinates.length - 1];
-      if (firstPoint[0] !== lastPoint[0] || firstPoint[1] !== lastPoint[1]) {
-        coordinates.push([firstPoint[0], firstPoint[1]]);
-      }
-
-      // Create polygon string for PostgreSQL native polygon type
-      // PostgreSQL polygon format: ((x1,y1),(x2,y2),(x3,y3)...)
-      const polygonString = `(${coordinates
-        .map((coord) => `(${coord[0]},${coord[1]})`)
-        .join(",")})`;
-
-      // Create disaster event using raw SQL for PostgreSQL native polygon type
-      const disaster = await prisma.$queryRaw`
+      // Use raw Prisma query to insert DisasterEvent with PostGIS geometry
+      await prisma.$executeRaw`
         INSERT INTO disaster_events ("eventName", "disasterType", "affectedArea", "isActive", "createdAt", "updatedAt")
         VALUES (
           ${eventName},
           ${disasterType}::"DisasterType",
-          ${polygonString}::polygon,
+          ST_GeomFromGeoJSON(${JSON.stringify(geoJsonPolygon)}),
           true,
           NOW(),
           NOW()
         )
-        RETURNING id, "eventName", "disasterType", "isActive", "createdAt"
+      `;
+
+      // Get the created disaster with its ID
+      const createdDisaster = await prisma.$queryRaw`
+        SELECT id, "eventName", "disasterType", "isActive", "createdAt",
+               ST_AsGeoJSON("affectedArea") as "affectedAreaGeoJSON"
+        FROM disaster_events 
+        WHERE "eventName" = ${eventName} AND "disasterType" = ${disasterType}::"DisasterType"
+        ORDER BY "createdAt" DESC 
+        LIMIT 1
       `;
 
       res.status(201).json({
         success: true,
-        message: "Disaster event created successfully",
+        message: "Disaster event created successfully with AI analysis",
         data: {
-          disaster: disaster[0],
-          affectedArea: coordinates,
+          disaster: {
+            ...createdDisaster[0],
+            affectedArea: JSON.parse(createdDisaster[0].affectedAreaGeoJSON),
+          },
+          aiAnalysis: {
+            source: "AI Service",
+            inputSatelliteData: satelliteData,
+            processedPolygon: geoJsonPolygon,
+          },
         },
       });
     } catch (error) {
@@ -157,118 +153,82 @@ router.get(
         });
       }
 
-      const {
-        page = 1,
-        limit = 10,
-        active = true,
-        type,
-        latitude,
-        longitude,
-      } = req.query;
+      const page = parseInt(req.query.page) || 1;
+      const limit = parseInt(req.query.limit) || 10;
+      const skip = (page - 1) * limit;
+      const { active = true, type, latitude, longitude } = req.query;
 
-      const offset = (page - 1) * limit;
-      let whereClause = "";
+      let whereClause = `WHERE "isActive" = ${active}`;
       let params = [];
 
-      // Build WHERE clause
-      if (active !== undefined) {
-        whereClause += `WHERE "isActive" = $${params.length + 1}`;
-        params.push(active === "true" || active === true);
-      }
-
       if (type) {
-        whereClause += `${whereClause ? " AND" : "WHERE"} "disasterType" = $${
-          params.length + 1
-        }`;
+        whereClause += ` AND "disasterType" = $${params.length + 1}`;
         params.push(type);
       }
 
-      // Add geospatial filtering if coordinates provided
+      // Point-in-polygon query if coordinates are provided
       if (latitude && longitude) {
-        // Using PostgreSQL point-in-polygon test with native polygon type
-        const geoCondition = `${whereClause ? " AND" : "WHERE"} point($${
+        whereClause += ` AND ST_Contains("affectedArea", ST_SetSRID(ST_MakePoint($${
           params.length + 1
-        }, $${params.length + 2}) <@ "affectedArea"`;
-        whereClause += geoCondition;
-        params.push(parseFloat(longitude));
-        params.push(parseFloat(latitude));
+        }, $${params.length + 2}), 4326))`;
+        params.push(parseFloat(longitude), parseFloat(latitude));
       }
 
-      const query = `
-        SELECT 
-          id,
-          "eventName",
-          "disasterType",
-          "affectedArea"::text as "affectedAreaText",
-          "isActive",
-          "createdAt",
-          "updatedAt"
-        FROM disaster_events
+      // Use $queryRawUnsafe for dynamic WHERE clause
+      let queryParams = [limit, skip];
+      let disasterQuery = `
+        SELECT id, "eventName", "disasterType", "isActive", "createdAt", "updatedAt",
+               ST_AsGeoJSON("affectedArea") as "affectedAreaGeoJSON",
+               ST_X(ST_Centroid("affectedArea")) as center_longitude,
+               ST_Y(ST_Centroid("affectedArea")) as center_latitude
+        FROM disaster_events 
         ${whereClause}
         ORDER BY "createdAt" DESC
-        LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+        LIMIT $${queryParams.length - 1} OFFSET $${queryParams.length}
       `;
 
-      params.push(parseInt(limit), offset);
-
-      const disasters = await prisma.$queryRawUnsafe(query, ...params);
-
-      // Parse polygon coordinates for each disaster
-      const formattedDisasters = disasters.map((disaster) => {
-        // Parse PostgreSQL polygon format: ((x1,y1),(x2,y2),...)
-        const polygonText = disaster.affectedAreaText;
-        let coordinates = [];
-
-        // Remove outer parentheses and extract coordinate pairs
-        if (polygonText.startsWith("(") && polygonText.endsWith(")")) {
-          const innerContent = polygonText.slice(1, -1); // Remove outer parentheses
-
-          // Match all coordinate pairs: (x,y)
-          const coordMatches = innerContent.match(/\([^)]+\)/g);
-
-          if (coordMatches) {
-            coordinates = coordMatches.map((coordPair) => {
-              // Remove parentheses and split by comma
-              const cleanPair = coordPair.slice(1, -1); // Remove ( and )
-              const [x, y] = cleanPair.split(",");
-              return [parseFloat(x), parseFloat(y)];
-            });
-          }
-        }
-
-        return {
-          ...disaster,
-          affectedArea: {
-            type: "Polygon",
-            coordinates: [coordinates],
-          },
-          affectedAreaText: undefined, // Remove the raw text field
-        };
-      });
-
-      // Get total count
-      const countQuery = `
-        SELECT COUNT(*) as total
-        FROM disaster_events
+      let totalQuery = `
+        SELECT COUNT(*)::int as count
+        FROM disaster_events 
         ${whereClause}
       `;
 
-      const countParams = params.slice(0, whereClause ? params.length - 2 : 0);
-      const totalResult = await prisma.$queryRawUnsafe(
-        countQuery,
-        ...countParams
-      );
-      const total = parseInt(totalResult[0].total);
+      const [disasters, totalResult] = await Promise.all([
+        prisma.$queryRawUnsafe(disasterQuery, ...params, ...queryParams),
+        prisma.$queryRawUnsafe(totalQuery, ...params)
+      ]);
+
+      const total = totalResult[0].count;
+
+      const formattedDisasters = disasters.map((disaster) => ({
+        id: disaster.id,
+        eventName: disaster.eventName,
+        disasterType: disaster.disasterType,
+        isActive: disaster.isActive,
+        createdAt: disaster.createdAt,
+        updatedAt: disaster.updatedAt,
+        affectedArea: JSON.parse(disaster.affectedAreaGeoJSON),
+        center: {
+          latitude: disaster.center_latitude,
+          longitude: disaster.center_longitude,
+        },
+      }));
 
       res.json({
         success: true,
+        message: "Disaster events retrieved successfully",
         data: {
           disasters: formattedDisasters,
           pagination: {
-            page: parseInt(page),
-            limit: parseInt(limit),
+            page,
+            limit,
             total,
             pages: Math.ceil(total / limit),
+          },
+          filters: {
+            active,
+            type: type || null,
+            pointQuery: latitude && longitude ? { latitude, longitude } : null,
           },
         },
       });
@@ -276,7 +236,7 @@ router.get(
       console.error("Get disasters error:", error);
       res.status(500).json({
         success: false,
-        message: "Failed to fetch disaster events",
+        message: "Failed to retrieve disaster events",
         error:
           process.env.NODE_ENV === "development"
             ? error.message
@@ -286,46 +246,49 @@ router.get(
   }
 );
 
-// @route   GET /api/disasters/:id
-// @desc    Get a specific disaster event
-// @access  Public (with rate limiting)
-router.get("/:id", async (req, res) => {
-  try {
-    const { id } = req.params;
+// =================== MAP DATA ENDPOINTS (PUBLIC) ===================
 
-    const disaster = await prisma.$queryRaw`
-      SELECT 
-        id,
-        "eventName",
-        "disasterType",
-        ST_AsGeoJSON("affectedArea") as "affectedAreaGeoJSON",
-        "isActive",
-        "createdAt",
-        "updatedAt"
-      FROM disaster_events
-      WHERE id = ${parseInt(id)}
+// @route   GET /api/map/events
+// @desc    Returns all active DisasterEvents with their affectedArea polygons
+// @access  Public
+router.get("/map/events", async (req, res) => {
+  try {
+    const activeDisasters = await prisma.$queryRaw`
+      SELECT id, "eventName", "disasterType", "isActive", "createdAt",
+             ST_AsGeoJSON("affectedArea") as "affectedAreaGeoJSON",
+             ST_X(ST_Centroid("affectedArea")) as center_longitude,
+             ST_Y(ST_Centroid("affectedArea")) as center_latitude
+      FROM disaster_events 
+      WHERE "isActive" = true
+      ORDER BY "createdAt" DESC
     `;
 
-    if (!disaster || disaster.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "Disaster event not found",
-      });
-    }
-
-    const disasterData = disaster[0];
-    disasterData.affectedArea = JSON.parse(disasterData.affectedAreaGeoJSON);
-    delete disasterData.affectedAreaGeoJSON;
+    const formattedEvents = activeDisasters.map((disaster) => ({
+      id: disaster.id,
+      eventName: disaster.eventName,
+      disasterType: disaster.disasterType,
+      isActive: disaster.isActive,
+      createdAt: disaster.createdAt,
+      affectedArea: JSON.parse(disaster.affectedAreaGeoJSON),
+      center: {
+        latitude: disaster.center_latitude,
+        longitude: disaster.center_longitude,
+      },
+    }));
 
     res.json({
       success: true,
-      data: { disaster: disasterData },
+      message: `Found ${formattedEvents.length} active disaster events`,
+      data: {
+        events: formattedEvents,
+        timestamp: new Date().toISOString(),
+      },
     });
   } catch (error) {
-    console.error("Get disaster error:", error);
+    console.error("Map events error:", error);
     res.status(500).json({
       success: false,
-      message: "Failed to fetch disaster event",
+      message: "Failed to retrieve map events",
       error:
         process.env.NODE_ENV === "development"
           ? error.message
@@ -334,126 +297,159 @@ router.get("/:id", async (req, res) => {
   }
 });
 
-// @route   PUT /api/disasters/:id
-// @desc    Update disaster event status
-// @access  Private (Admin/Department only)
-router.put(
-  "/:id",
-  auth,
-  [
-    body("isActive")
-      .optional()
-      .isBoolean()
-      .withMessage("isActive must be a boolean"),
-    body("eventName")
-      .optional()
-      .isLength({ min: 3, max: 100 })
-      .withMessage("Event name must be between 3 and 100 characters"),
-  ],
-  async (req, res) => {
-    try {
-      const errors = validationResult(req);
-      if (!errors.isEmpty()) {
-        return res.status(400).json({
-          success: false,
-          message: "Validation failed",
-          errors: errors.array(),
-        });
-      }
-
-      // Check if user has permission
-      if (!["ADMIN", "DEPARTMENT", "SUPER_ADMIN"].includes(req.user.role)) {
-        return res.status(403).json({
-          success: false,
-          message: "Access denied. Insufficient permissions.",
-        });
-      }
-
-      const { id } = req.params;
-      const updateData = {};
-
-      if (req.body.isActive !== undefined) {
-        updateData.isActive = req.body.isActive;
-      }
-
-      if (req.body.eventName) {
-        updateData.eventName = req.body.eventName;
-      }
-
-      const updatedDisaster = await prisma.disasterEvent.update({
-        where: { id: parseInt(id) },
-        data: updateData,
-      });
-
-      res.json({
-        success: true,
-        message: "Disaster event updated successfully",
-        data: { disaster: updatedDisaster },
-      });
-    } catch (error) {
-      console.error("Update disaster error:", error);
-      res.status(500).json({
-        success: false,
-        message: "Failed to update disaster event",
-        error:
-          process.env.NODE_ENV === "development"
-            ? error.message
-            : "Internal server error",
-      });
-    }
-  }
-);
-
-// @route   GET /api/disasters/check-point/:lat/:lng
-// @desc    Check if a point is within any active disaster area
-// @access  Public (with rate limiting)
-router.get("/check-point/:lat/:lng", async (req, res) => {
+// @route   GET /api/map/sos
+// @desc    Returns all SOS records with status NEW or ASSIGNED
+// @access  Public
+router.get("/map/sos", async (req, res) => {
   try {
-    const { lat, lng } = req.params;
-
-    // Validate coordinates
-    const latitude = parseFloat(lat);
-    const longitude = parseFloat(lng);
-
-    if (
-      isNaN(latitude) ||
-      isNaN(longitude) ||
-      latitude < -90 ||
-      latitude > 90 ||
-      longitude < -180 ||
-      longitude > 180
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid coordinates",
-      });
-    }
-
-    const disasters = await prisma.$queryRaw`
-      SELECT 
-        id,
-        "eventName",
-        "disasterType",
-        "isActive",
-        "createdAt"
-      FROM disaster_events
-      WHERE "isActive" = true
-        AND ST_Contains("affectedArea", ST_GeomFromText(${`POINT(${longitude} ${latitude})`}, 4326))
-      ORDER BY "createdAt" DESC
+    const activeSOS = await prisma.$queryRaw`
+      SELECT s.id, s.text, s.status, s.category, s.urgency, s."createdAt",
+             s.location[0] as longitude, s.location[1] as latitude,
+             u."fullName" as creator_name, u.role as creator_role
+      FROM sos_requests s
+      JOIN users u ON s."createdById" = u.id
+      WHERE s.status IN ('NEW', 'ASSIGNED')
+      ORDER BY s."createdAt" DESC
     `;
+
+    const formattedSOS = activeSOS.map((sos) => ({
+      id: sos.id,
+      text: sos.text,
+      status: sos.status,
+      category: sos.category,
+      urgency: sos.urgency,
+      createdAt: sos.createdAt,
+      location: {
+        latitude: sos.latitude,
+        longitude: sos.longitude,
+      },
+      creator: {
+        name: sos.creator_name,
+        role: sos.creator_role,
+      },
+    }));
 
     res.json({
       success: true,
+      message: `Found ${formattedSOS.length} active SOS requests`,
       data: {
-        inDisasterZone: disasters.length > 0,
-        disasters: disasters,
+        sosRequests: formattedSOS,
+        timestamp: new Date().toISOString(),
       },
     });
   } catch (error) {
-    console.error("Check point error:", error);
+    console.error("Map SOS error:", error);
     res.status(500).json({
       success: false,
-      message: "Failed to check point",
+      message: "Failed to retrieve map SOS data",
+      error:
+        process.env.NODE_ENV === "development"
+          ? error.message
+          : "Internal server error",
+    });
+  }
+});
+
+// @route   GET /api/map/heatmap
+// @desc    Critical geospatial query - joins DisasterEvent and SOS tables using PostGIS ST_Within
+// @access  Public
+router.get("/map/heatmap", async (req, res) => {
+  try {
+    // Complex geospatial query to count SOS points within each disaster polygon
+    // Convert PostgreSQL native points to PostGIS geometry for spatial join
+    const heatmapData = await prisma.$queryRaw`
+      SELECT 
+        d.id,
+        d."eventName",
+        d."disasterType",
+        d."createdAt",
+        ST_X(ST_Centroid(d."affectedArea")) as center_longitude,
+        ST_Y(ST_Centroid(d."affectedArea")) as center_latitude,
+        COUNT(s.id) as sos_count,
+        COUNT(CASE WHEN s.urgency = 'Critical' THEN 1 END) as critical_count,
+        COUNT(CASE WHEN s.urgency = 'High' THEN 1 END) as high_count,
+        COUNT(CASE WHEN s.urgency = 'Medium' THEN 1 END) as medium_count,
+        COUNT(CASE WHEN s.urgency = 'Low' THEN 1 END) as low_count,
+        ST_AsGeoJSON(d."affectedArea") as "affectedAreaGeoJSON"
+      FROM disaster_events d
+      LEFT JOIN sos_requests s ON ST_Within(
+        ST_SetSRID(ST_MakePoint(s.location[0], s.location[1]), 4326), 
+        d."affectedArea"
+      )
+      WHERE d."isActive" = true
+      GROUP BY d.id, d."eventName", d."disasterType", d."createdAt", d."affectedArea"
+      ORDER BY sos_count DESC, d."createdAt" DESC
+    `;
+
+    // Calculate impact level based on SOS count and urgency distribution
+    const formattedHeatmap = heatmapData.map((item) => {
+      const totalSOS = parseInt(item.sos_count);
+      const criticalCount = parseInt(item.critical_count);
+      const highCount = parseInt(item.high_count);
+
+      let impact = "LOW";
+      if (totalSOS === 0) {
+        impact = "MINIMAL";
+      } else if (criticalCount > 0 || totalSOS > 10) {
+        impact = "CRITICAL";
+      } else if (highCount > 0 || totalSOS > 5) {
+        impact = "HIGH";
+      } else if (totalSOS > 2) {
+        impact = "MEDIUM";
+      }
+
+      return {
+        id: item.id,
+        eventName: item.eventName,
+        disasterType: item.disasterType,
+        impact,
+        sosCount: totalSOS,
+        urgencyBreakdown: {
+          critical: parseInt(item.critical_count),
+          high: parseInt(item.high_count),
+          medium: parseInt(item.medium_count),
+          low: parseInt(item.low_count),
+        },
+        center: {
+          lat: item.center_latitude,
+          lon: item.center_longitude,
+        },
+        affectedArea: JSON.parse(item.affectedAreaGeoJSON),
+        createdAt: item.createdAt,
+      };
+    });
+
+    // Calculate overall statistics
+    const totalSOS = formattedHeatmap.reduce(
+      (sum, item) => sum + item.sosCount,
+      0
+    );
+    const totalEvents = formattedHeatmap.length;
+    const criticalEvents = formattedHeatmap.filter(
+      (item) => item.impact === "CRITICAL"
+    ).length;
+
+    res.json({
+      success: true,
+      message: `Heatmap data generated for ${totalEvents} active disasters with ${totalSOS} SOS requests`,
+      data: {
+        heatmap: formattedHeatmap,
+        statistics: {
+          totalEvents,
+          totalSOS,
+          criticalEvents,
+          averageSOSPerEvent:
+            totalEvents > 0 ? Math.round(totalSOS / totalEvents) : 0,
+        },
+        timestamp: new Date().toISOString(),
+        note: "Data includes PostGIS ST_Within spatial joins for accurate geospatial analysis",
+      },
+    });
+  } catch (error) {
+    console.error("Heatmap error:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to generate heatmap data",
       error:
         process.env.NODE_ENV === "development"
           ? error.message

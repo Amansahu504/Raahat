@@ -12,6 +12,7 @@ const prisma = new PrismaClient();
 // Import routes
 const authRoutes = require("./routes/auth");
 const userRoutes = require("./routes/users");
+const userProfileRoutes = require("./routes/user");
 const sosRoutes = require("./routes/sos");
 const disasterRoutes = require("./routes/disasters");
 
@@ -80,8 +81,10 @@ app.get("/api/health", async (req, res) => {
 // API Routes
 app.use("/api/auth", authRoutes);
 app.use("/api/users", userRoutes);
+app.use("/api/user", userProfileRoutes);
 app.use("/api/sos", sosRoutes);
 app.use("/api/disasters", disasterRoutes);
+app.use("/api/map", disasterRoutes); // Map endpoints are in disasters routes
 
 // Default route
 app.get("/", (req, res) => {

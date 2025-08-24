@@ -3,7 +3,7 @@ const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const { body, validationResult } = require("express-validator");
 const { PrismaClient } = require("@prisma/client");
-const { auth } = require("../middleware/auth");
+const { protect } = require("../middleware/auth");
 const { authLimiter } = require("../middleware/rateLimiter");
 
 const router = express.Router();
@@ -38,11 +38,29 @@ const loginValidation = [
   body("password").notEmpty().withMessage("Password is required"),
 ];
 
-// Generate JWT token
-const generateToken = (userId) => {
-  return jwt.sign({ userId }, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRES_IN || "7d",
-  });
+const locationValidation = [
+  body("latitude")
+    .isFloat({ min: -90, max: 90 })
+    .withMessage("Latitude must be a number between -90 and 90"),
+  body("longitude")
+    .isFloat({ min: -180, max: 180 })
+    .withMessage("Longitude must be a number between -180 and 180"),
+];
+
+// Generate JWT token with user data
+const generateToken = (user) => {
+  return jwt.sign(
+    {
+      userId: user.id,
+      id: user.id,
+      role: user.role,
+      fullName: user.fullName,
+    },
+    process.env.JWT_SECRET,
+    {
+      expiresIn: process.env.JWT_EXPIRES_IN || "7d",
+    }
+  );
 };
 
 // @route   POST /api/auth/register
@@ -107,7 +125,7 @@ router.post(
       });
 
       // Generate token
-      const token = generateToken(user.id);
+      const token = generateToken(user);
 
       res.status(201).json({
         success: true,
@@ -167,7 +185,7 @@ router.post("/login", authLimiter, loginValidation, async (req, res, next) => {
     }
 
     // Generate token
-    const token = generateToken(user.id);
+    const token = generateToken(user);
 
     // Create user response without password
     const userResponse = {
@@ -196,7 +214,7 @@ router.post("/login", authLimiter, loginValidation, async (req, res, next) => {
 // @route   GET /api/auth/verify
 // @desc    Verify JWT token
 // @access  Private
-router.get("/verify", auth, async (req, res) => {
+router.get("/verify", protect, async (req, res) => {
   res.json({
     success: true,
     message: "Token is valid",
@@ -206,10 +224,70 @@ router.get("/verify", auth, async (req, res) => {
   });
 });
 
+// @route   PUT /api/auth/location
+// @desc    Update user location
+// @access  Private
+router.put("/location", protect, locationValidation, async (req, res, next) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({
+        error: "Validation failed",
+        errors: errors.array(),
+      });
+    }
+
+    const { latitude, longitude } = req.body;
+    const userId = req.user.id;
+
+    // Update user location using PostgreSQL native point type
+    const updatedUser = await prisma.$queryRaw`
+      UPDATE users 
+      SET location = point(${longitude}, ${latitude}),
+          "updatedAt" = NOW()
+      WHERE id = ${userId}
+      RETURNING id, email, "fullName", phone, role, "isVerified", "isAvailable", 
+                location[0] as longitude, location[1] as latitude, "updatedAt"
+    `;
+
+    if (!updatedUser || updatedUser.length === 0) {
+      return res.status(404).json({
+        error: "User not found",
+        message: "Unable to update user location",
+      });
+    }
+
+    const user = updatedUser[0];
+
+    res.json({
+      success: true,
+      message: "Location updated successfully",
+      data: {
+        user: {
+          id: user.id,
+          email: user.email,
+          fullName: user.fullName,
+          phone: user.phone,
+          role: user.role,
+          isVerified: user.isVerified,
+          isAvailable: user.isAvailable,
+          location: {
+            latitude: user.latitude,
+            longitude: user.longitude,
+          },
+          updatedAt: user.updatedAt,
+        },
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // @route   POST /api/auth/logout
 // @desc    Logout user (client-side token removal)
 // @access  Private
-router.post("/logout", auth, (req, res) => {
+router.post("/logout", protect, (req, res) => {
   // In a stateless JWT system, logout is handled client-side
   // You could implement a token blacklist here if needed
   res.json({

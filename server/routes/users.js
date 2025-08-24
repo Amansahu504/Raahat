@@ -1,7 +1,7 @@
 const express = require("express");
 const { body, validationResult, query } = require("express-validator");
 const { PrismaClient } = require("@prisma/client");
-const { auth, adminAuth } = require("../middleware/auth");
+const { protect, authorize } = require("../middleware/auth");
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -29,7 +29,7 @@ const updateProfileValidation = [
 // @route   GET /api/users/me
 // @desc    Get current user profile
 // @access  Private
-router.get("/me", auth, async (req, res, next) => {
+router.get("/me", protect, async (req, res, next) => {
   try {
     const user = await prisma.user.findUnique({
       where: { id: req.user.id },
@@ -55,7 +55,7 @@ router.get("/me", auth, async (req, res, next) => {
 
     if (!user) {
       return res.status(404).json({
-        error: "User not found",
+        success: false,
         message: "User profile not found",
       });
     }
@@ -73,12 +73,13 @@ router.get("/me", auth, async (req, res, next) => {
 // @route   PUT /api/users/me
 // @desc    Update current user profile
 // @access  Private
-router.put("/me", auth, updateProfileValidation, async (req, res, next) => {
+router.put("/me", protect, updateProfileValidation, async (req, res, next) => {
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
       return res.status(400).json({
-        error: "Validation failed",
+        success: false,
+        message: "Validation failed",
         errors: errors.array(),
       });
     }
@@ -121,60 +122,75 @@ router.put("/me", auth, updateProfileValidation, async (req, res, next) => {
 // @route   GET /api/users
 // @desc    Get all users (Admin only)
 // @access  Private/Admin
-router.get("/", auth, adminAuth, async (req, res, next) => {
-  try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
-    const skip = (page - 1) * limit;
+router.get(
+  "/",
+  protect,
+  authorize("ADMIN", "SUPER_ADMIN"),
+  async (req, res, next) => {
+    try {
+      const page = parseInt(req.query.page) || 1;
+      const limit = parseInt(req.query.limit) || 10;
+      const skip = (page - 1) * limit;
 
-    const [users, total] = await Promise.all([
-      prisma.user.findMany({
-        skip,
-        take: limit,
-        select: {
-          id: true,
-          email: true,
-          fullName: true,
-          phone: true,
-          role: true,
-          isVerified: true,
-          isAvailable: true,
-          createdAt: true,
-          _count: {
-            select: {
-              sosRequests: true,
-              assignedSos: true,
+      const [users, total] = await Promise.all([
+        prisma.user.findMany({
+          skip,
+          take: limit,
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+            phone: true,
+            role: true,
+            isVerified: true,
+            isAvailable: true,
+            createdAt: true,
+            _count: {
+              select: {
+                sosRequests: true,
+                assignedSos: true,
+              },
             },
           },
+          orderBy: { createdAt: "desc" },
+        }),
+        prisma.user.count(),
+      ]);
+
+      const pagination = {
+        page,
+        limit,
+        total,
+        pages: Math.ceil(total / limit),
+      };
+
+      res.json({
+        success: true,
+        message: "Users retrieved successfully",
+        data: {
+          users,
+          pagination,
         },
-        orderBy: { createdAt: "desc" },
-      }),
-      prisma.user.count(),
-    ]);
-
-    const pagination = {
-      page,
-      limit,
-      total,
-      pages: Math.ceil(total / limit),
-    };
-
-    res.json({
-      message: "Users retrieved successfully",
-      users,
-      pagination,
-    });
-  } catch (error) {
-    next(error);
+      });
+    } catch (error) {
+      next(error);
+    }
   }
-});
+);
 
 // @route   GET /api/users/:id
 // @desc    Get user by ID
 // @access  Public
 router.get("/:id", async (req, res, next) => {
   try {
-    const { id } = req.params;
+    const id = parseInt(req.params.id);
+
+    if (isNaN(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid user ID",
+      });
+    }
 
     const user = await prisma.user.findUnique({
       where: { id },
@@ -199,14 +215,15 @@ router.get("/:id", async (req, res, next) => {
 
     if (!user) {
       return res.status(404).json({
-        error: "User not found",
+        success: false,
         message: "User with the specified ID was not found",
       });
     }
 
     res.json({
+      success: true,
       message: "User retrieved successfully",
-      user,
+      data: { user },
     });
   } catch (error) {
     next(error);
@@ -216,47 +233,60 @@ router.get("/:id", async (req, res, next) => {
 // @route   PATCH /api/users/:id/status
 // @desc    Update user verification status (Admin only)
 // @access  Private/Admin
-router.patch("/:id/status", auth, adminAuth, async (req, res, next) => {
-  try {
-    const { id } = req.params;
-    const { isVerified } = req.body;
+router.patch(
+  "/:id/status",
+  protect,
+  authorize("ADMIN", "SUPER_ADMIN"),
+  async (req, res, next) => {
+    try {
+      const id = parseInt(req.params.id);
+      const { isVerified } = req.body;
 
-    if (typeof isVerified !== "boolean") {
-      return res.status(400).json({
-        error: "Invalid input",
-        message: "isVerified must be a boolean value",
+      if (isNaN(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid user ID",
+        });
+      }
+
+      if (typeof isVerified !== "boolean") {
+        return res.status(400).json({
+          success: false,
+          message: "isVerified must be a boolean value",
+        });
+      }
+
+      // Prevent admin from unverifying themselves
+      if (id === req.user.id && !isVerified) {
+        return res.status(400).json({
+          success: false,
+          message: "You cannot unverify your own account",
+        });
+      }
+
+      const user = await prisma.user.update({
+        where: { id },
+        data: { isVerified },
+        select: {
+          id: true,
+          email: true,
+          fullName: true,
+          phone: true,
+          role: true,
+          isVerified: true,
+          updatedAt: true,
+        },
       });
-    }
 
-    // Prevent admin from unverifying themselves
-    if (id === req.user.id && !isVerified) {
-      return res.status(400).json({
-        error: "Invalid operation",
-        message: "You cannot unverify your own account",
+      res.json({
+        success: true,
+        message: `User ${isVerified ? "verified" : "unverified"} successfully`,
+        data: { user },
       });
+    } catch (error) {
+      next(error);
     }
-
-    const user = await prisma.user.update({
-      where: { id },
-      data: { isVerified },
-      select: {
-        id: true,
-        email: true,
-        fullName: true,
-        phone: true,
-        role: true,
-        isVerified: true,
-        updatedAt: true,
-      },
-    });
-
-    res.json({
-      message: `User ${isVerified ? "verified" : "unverified"} successfully`,
-      user,
-    });
-  } catch (error) {
-    next(error);
   }
-});
+);
 
 module.exports = router;
