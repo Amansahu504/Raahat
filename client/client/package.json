@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "raahat-client": "file:.."
+  }
+}
